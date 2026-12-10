@@ -16,9 +16,16 @@ type metricRequest struct {
 }
 
 func main() {
+	a := &analyzer{
+		samples: make(chan metricRequest),
+		results: make(chan analysis),
+	}
+	go a.run()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", health)
-	mux.HandleFunc("POST /metrics", receiveMetric)
+	mux.HandleFunc("POST /metrics", a.receiveMetric)
+	mux.HandleFunc("GET /analyze", a.analyze)
 
 	server := &http.Server{
 		Addr:         ":8080",
@@ -37,7 +44,7 @@ func health(w http.ResponseWriter, _ *http.Request) {
 	io.WriteString(w, `{"status":"ok"}`)
 }
 
-func receiveMetric(w http.ResponseWriter, r *http.Request) {
+func (a *analyzer) receiveMetric(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
 	if err != nil {
 		var limit *http.MaxBytesError
@@ -59,8 +66,22 @@ func receiveMetric(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	a.samples <- m
+	writeJSON(w, m)
+}
+
+func (a *analyzer) analyze(w http.ResponseWriter, _ *http.Request) {
+	result := <-a.results
+	if result.Samples == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, result)
+}
+
+func writeJSON(w http.ResponseWriter, value any) {
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(m); err != nil {
-		log.Printf("Sending metric response: %v", err)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		log.Printf("Sending JSON response: %v", err)
 	}
 }
