@@ -35,12 +35,14 @@ func (a *analyzer) process(ctx context.Context, sample *metricRequest) (analysis
 	if sample == nil && a.cache {
 		data, err := a.db.Get(ctx, cacheKey).Bytes()
 		if err == nil {
+			cacheHits.Inc()
 			err = json.Unmarshal(data, &result)
 			return result, err
 		}
 		if err != redis.Nil {
 			return result, err
 		}
+		cacheMisses.Inc()
 	}
 
 	samples, version, err := a.snapshot(ctx, sample)

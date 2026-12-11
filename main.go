@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -38,8 +39,9 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", health)
-	mux.HandleFunc("POST /metrics", a.receiveMetric)
-	mux.HandleFunc("GET /analyze", a.analyze)
+	mux.Handle("GET /metrics", promhttp.Handler())
+	mux.Handle("POST /metrics", instrument("/metrics", a.receiveMetric))
+	mux.Handle("GET /analyze", instrument("/analyze", a.analyze))
 
 	server := &http.Server{
 		Addr:         addr,
@@ -80,9 +82,13 @@ func (a *analyzer) receiveMetric(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := a.process(r.Context(), &m); err != nil {
+	result, err := a.process(r.Context(), &m)
+	if err != nil {
 		unavailable(w, err)
 		return
+	}
+	if result.CPU.Anomaly || result.RPS.Anomaly {
+		anomalies.Inc()
 	}
 	writeJSON(w, m)
 }

@@ -64,6 +64,7 @@ instance clears it.
 
 - `GET /health` returns HTTP 200 with `{"status":"ok"}`.
 - `POST /metrics` accepts one JSON object and returns HTTP 200 with the validated sample.
+- `GET /metrics` exposes Prometheus metrics.
 - `GET /analyze` returns HTTP 204 before the first sample, then HTTP 200 with the latest analysis.
 
 All three fields are required.
@@ -113,3 +114,60 @@ The script fills the window with 50 samples and evaluates 1000 more, including
 10 injected spikes. It compares each prediction with the next observed value.
 Accuracy is `100 * (1 - sum(abs(prediction - actual)) / sum(actual))` for each
 metric. A normal event counts as a false positive if either metric is flagged.
+
+## Prometheus metrics
+
+Run `curl -s http://localhost:8080/metrics | grep '^gonalysis_'` to inspect
+the application metrics. Request counts and durations cover `POST /metrics`
+and `GET /analyze` only. Health checks and scrapes are excluded.
+
+| Metric                                    | Description                                     |
+|-------------------------------------------|-------------------------------------------------|
+| `gonalysis_http_requests_total`           | Requests by route and HTTP status code          |
+| `gonalysis_http_request_duration_seconds` | Latency histogram by route                      |
+| `gonalysis_anomalies_total`               | Samples flagged for CPU, RPS or both            |
+| `gonalysis_cache_lookups_total`           | Analysis cache lookups by result (hit or miss)  |
+
+Use `sum(rate(gonalysis_http_requests_total[1m]))` for service RPS and
+`sum(increase(gonalysis_anomalies_total[1m]))` for anomalies per minute.
+The RPS value inside a submitted sample is simulated device data.
+
+## Local load tests
+
+Start Redis and the service, then install Locust in a virtual environment.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r loadtest/requirements.txt
+mkdir -p loadtest/results
+```
+
+Each user targets 10 requests per second. These short ingestion runs target
+500 and 1000 RPS. Locust resets statistics once all users have started.
+
+```sh
+.venv/bin/locust -f loadtest/locustfile.py -H http://localhost:8080 \
+  --headless --reset-stats -u 50 -r 25 -t 32s --csv loadtest/results/local500 --tags ingest
+.venv/bin/locust -f loadtest/locustfile.py -H http://localhost:8080 \
+  --headless --reset-stats -u 100 -r 25 -t 34s --csv loadtest/results/local1000 --tags ingest
+```
+
+Use `--tags spikes` to inject a CPU and RPS spike every 100th submission.
+Use `--tags analysis` to benchmark reads after submitting at least one sample.
+Select one tag per run. Check the measured request rate, failure count and
+95th percentile latency in milliseconds in the Locust summary. CSV output
+under `loadtest/results/` is ignored by Git.
+
+### Preliminary local baseline
+
+Locust 2.48.0 sent samples directly to one Go process with local Redis and
+caching enabled. Each run measured about 31 seconds after ramp-up.
+
+| Target RPS | Measured RPS | Requests | Failures | p95 latency |
+|-----------:|-------------:|---------:|---------:|------------:|
+|        500 |       501.50 |    15450 |        0 |        7 ms |
+|       1000 |      1002.92 |    30900 |        0 |       12 ms |
+
+Neither ingestion run raised an anomaly. In a separate run with 990 samples
+and 9 injected spikes, the anomaly counter increased by 9. The next 490
+analysis reads all hit the cache and left the anomaly counter unchanged.
