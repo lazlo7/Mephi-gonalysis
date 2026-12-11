@@ -6,7 +6,10 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 type metricRequest struct {
@@ -16,9 +19,20 @@ type metricRequest struct {
 }
 
 func main() {
+	addr := os.Getenv("HTTP_ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
 	a := &analyzer{
-		samples: make(chan metricRequest),
-		results: make(chan analysis),
+		db: redis.NewClient(&redis.Options{
+			Addr:          os.Getenv("REDIS_ADDR"),
+			Password:      os.Getenv("REDIS_PASSWORD"),
+			DialTimeout:   time.Second,
+			DialerRetries: 1,
+			MaxRetries:    -1, // Replaying an append could duplicate a sample.
+		}),
+		cache: os.Getenv("CACHE_ENABLED") != "false",
+		jobs:  make(chan job),
 	}
 	go a.run()
 
@@ -28,7 +42,7 @@ func main() {
 	mux.HandleFunc("GET /analyze", a.analyze)
 
 	server := &http.Server{
-		Addr:         ":8080",
+		Addr:         addr,
 		Handler:      mux,
 		ReadTimeout:  5 * time.Second,
 		WriteTimeout: 5 * time.Second,
@@ -66,17 +80,29 @@ func (a *analyzer) receiveMetric(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.samples <- m
+	if _, err := a.process(r.Context(), &m); err != nil {
+		unavailable(w, err)
+		return
+	}
 	writeJSON(w, m)
 }
 
-func (a *analyzer) analyze(w http.ResponseWriter, _ *http.Request) {
-	result := <-a.results
+func (a *analyzer) analyze(w http.ResponseWriter, r *http.Request) {
+	result, err := a.process(r.Context(), nil)
+	if err != nil {
+		unavailable(w, err)
+		return
+	}
 	if result.Samples == 0 {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	writeJSON(w, result)
+}
+
+func unavailable(w http.ResponseWriter, err error) {
+	log.Printf("Processing metrics: %v", err)
+	http.Error(w, "analytics unavailable", http.StatusServiceUnavailable)
 }
 
 func writeJSON(w http.ResponseWriter, value any) {

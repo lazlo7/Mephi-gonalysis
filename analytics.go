@@ -16,54 +16,46 @@ type forecast struct {
 	Anomaly    bool    `json:"anomaly"`
 }
 
-type analyzer struct {
-	samples chan metricRequest
-	results chan analysis
+type job struct {
+	samples []metricRequest
+	result  chan analysis
 }
 
-// One goroutine owns both windows. Readers get a copy of the latest result.
+// Each job contains a consistent snapshot from Redis.
 func (a *analyzer) run() {
-	var cpu, rps window
-	var latest analysis
-	for {
-		select {
-		case m := <-a.samples:
-			latest.Timestamp = m.Timestamp
-			latest.CPU = cpu.add(*m.CPU)
-			latest.RPS = rps.add(*m.RPS)
-			latest.Samples = cpu.count
-		case a.results <- latest:
+	for j := range a.jobs {
+		var cpu, rps [windowSize + 1]float64
+		n := len(j.samples)
+		for i, m := range j.samples {
+			cpu[i], rps[i] = *m.CPU, *m.RPS
+		}
+		j.result <- analysis{
+			Timestamp: j.samples[n-1].Timestamp,
+			Samples:   min(n, windowSize),
+			CPU:       predict(cpu[:n]),
+			RPS:       predict(rps[:n]),
 		}
 	}
 }
 
-type window struct {
-	values [windowSize]float64
-	count  int
-	next   int
-	mean   float64
-	stdDev float64
+func predict(values []float64) forecast {
+	var f forecast
+	if len(values) > windowSize {
+		mean, stdDev := stats(values[:windowSize])
+		f.Anomaly = math.Abs(values[windowSize]-mean) > 2*stdDev
+		values = values[1:]
+	}
+	f.Prediction, _ = stats(values)
+	return f
 }
 
-func (w *window) add(value float64) forecast {
-	// Compare against the previous window before updating the forecast.
-	// This is |z| > 2 without dividing by zero for a constant window.
-	anomaly := w.count == windowSize && math.Abs(value-w.mean) > 2*w.stdDev
-
-	w.values[w.next] = value
-	w.next = (w.next + 1) % windowSize
-	if w.count < windowSize {
-		w.count++
-	}
-
-	// Welford's algorithm computes the mean and variance in one pass.
+// Welford's algorithm computes the mean and variance in one pass.
+func stats(values []float64) (float64, float64) {
 	var mean, sumSquares float64
-	for i, x := range w.values[:w.count] {
+	for i, x := range values {
 		delta := x - mean
 		mean += delta / float64(i+1)
 		sumSquares += delta * (x - mean)
 	}
-	w.mean = mean
-	w.stdDev = math.Sqrt(sumSquares / float64(w.count))
-	return forecast{Prediction: mean, Anomaly: anomaly}
+	return mean, math.Sqrt(sumSquares / float64(len(values)))
 }
