@@ -3,7 +3,29 @@
 Gonalysis is a Go HTTP service for simulated CPU and request rate measurements.
 It forecasts the next sample and detects anomalies using the last 50 events.
 
-## Run locally
+## Run with Docker Compose
+
+From the repository root, build the Go image and start the service with Redis.
+Keep port 8080 free on the host.
+
+```sh
+docker compose up --build -d --wait
+docker compose ps
+docker image ls gonalysis:local
+```
+
+The multi-stage build uses Go 1.26 and copies only the static binary into
+the runtime image. The service runs as UID 10001 and listens on host address
+`127.0.0.1:8080`. Redis is accessible inside the Compose network on
+`redis:6379`. Its port is not published to the host.
+
+After testing, stop the containers and remove their temporary data.
+
+```sh
+docker compose down --volumes
+```
+
+## Run directly on the host
 
 Use Go 1.22 or newer and Redis. Start a dedicated Redis instance from the
 repository root if you don't already have one for this project.
@@ -18,7 +40,9 @@ In a second terminal, start the Go service from the repository root.
 go run .
 ```
 
-In another terminal, check the service and submit a sample.
+## Try the service
+
+With either setup running, check the service and submit a sample.
 
 ```sh
 curl -i http://localhost:8080/health
