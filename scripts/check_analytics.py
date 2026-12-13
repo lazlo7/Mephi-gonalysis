@@ -2,6 +2,7 @@
 
 import json
 import random
+import sys
 from http.client import HTTPConnection
 
 
@@ -17,7 +18,8 @@ def send(connection, method, path, sample=None):
 
 def main():
     rng = random.Random(42)
-    connection = HTTPConnection("localhost", 8080, timeout=5)
+    address = sys.argv[1] if len(sys.argv) > 1 else "localhost:8080"
+    connection = HTTPConnection(address, timeout=5)
     errors = {"cpu": 0, "rps": 0}
     totals = {"cpu": 0, "rps": 0}
     spikes = detected = normal = false_positives = 0

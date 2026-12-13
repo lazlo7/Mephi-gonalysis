@@ -52,6 +52,53 @@ curl -i http://localhost:8080/metrics \
 curl -i http://localhost:8080/analyze
 ```
 
+## Deploy to Minikube
+
+The local Kubernetes setup uses Docker on Linux, Minikube 1.39.0,
+kubectl 1.37.0 and Helm 3.19.4. Run these commands from the repository root.
+The profile and namespace are both named `gonalysis`.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+minikube start -p gonalysis --driver=docker --cpus=4 --memory=6144 \
+  --kubernetes-version=v1.37.0 --addons=metrics-server,ingress
+kubectl --context gonalysis -n ingress-nginx rollout status deployment/ingress-nginx-controller
+docker build -t gonalysis:local .
+minikube -p gonalysis image load gonalysis:local
+helm upgrade --install redis oci://registry-1.docker.io/bitnamicharts/redis \
+  --version 28.3.20 --kube-context gonalysis -n gonalysis --create-namespace \
+  -f k8s/redis-values.yaml --wait
+kubectl --context gonalysis -n gonalysis apply -f k8s/app.yaml
+kubectl --context gonalysis -n gonalysis rollout status deployment/gonalysis
+```
+
+The Bitnami chart runs a single Redis Deployment with ephemeral storage.
+The application reads its Redis password from the Helm-generated Secret and
+its connection address and cache setting from a ConfigMap. Each Go pod requests
+30 millicores of CPU. The HPA targets 70% of that request on average and
+keeps 2 to 5 replicas.
+
+Check the deployment and send samples through NGINX Ingress. CPU readings
+can take a minute to appear after startup. Run the synthetic check without
+other traffic because it replaces the samples in the rolling window.
+
+```sh
+kubectl --context gonalysis -n gonalysis get pods,svc,ingress,hpa
+kubectl --context gonalysis -n gonalysis top pods
+address=$(minikube -p gonalysis ip)
+python3 scripts/check_analytics.py "$address:80"
+curl -s "http://$address/analyze"
+```
+
+Ingress routes `/metrics` and `/analyze`. A scrape through Ingress returns
+the counters of one replica. For load tests, use `-H "http://$address"` in
+the Locust commands below.
+
+After Go changes, repeat the Docker build and image load commands, then run
+`kubectl --context gonalysis -n gonalysis rollout restart deployment/gonalysis`.
+Use `minikube stop -p gonalysis` to pause the cluster and
+`minikube start -p gonalysis` to resume it.
+
 ## Shared state and caching
 
 | Variable         | Default          | Purpose                                      |
@@ -87,6 +134,7 @@ instance clears it.
 ## HTTP API
 
 - `GET /health` returns HTTP 200 with `{"status":"ok"}`.
+- `GET /ready` returns HTTP 200 if Redis responds to a ping and HTTP 503 otherwise.
 - `POST /metrics` accepts one JSON object and returns HTTP 200 with the validated sample.
 - `GET /metrics` exposes Prometheus metrics.
 - `GET /analyze` returns HTTP 204 before the first sample, then HTTP 200 with the latest analysis.

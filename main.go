@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -26,11 +27,12 @@ func main() {
 	}
 	a := &analyzer{
 		db: redis.NewClient(&redis.Options{
-			Addr:          os.Getenv("REDIS_ADDR"),
-			Password:      os.Getenv("REDIS_PASSWORD"),
-			DialTimeout:   time.Second,
-			DialerRetries: 1,
-			MaxRetries:    -1, // Replaying an append could duplicate a sample.
+			Addr:                  os.Getenv("REDIS_ADDR"),
+			Password:              os.Getenv("REDIS_PASSWORD"),
+			DialTimeout:           time.Second,
+			DialerRetries:         1,
+			ContextTimeoutEnabled: true,
+			MaxRetries:            -1, // Replaying an append could duplicate a sample.
 		}),
 		cache: os.Getenv("CACHE_ENABLED") != "false",
 		jobs:  make(chan job),
@@ -39,6 +41,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", health)
+	mux.HandleFunc("GET /ready", a.ready)
 	mux.Handle("GET /metrics", promhttp.Handler())
 	mux.Handle("POST /metrics", instrument("/metrics", a.receiveMetric))
 	mux.Handle("GET /analyze", instrument("/analyze", a.analyze))
@@ -58,6 +61,16 @@ func main() {
 func health(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	io.WriteString(w, `{"status":"ok"}`)
+}
+
+func (a *analyzer) ready(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
+	if err := a.db.Ping(ctx).Err(); err != nil {
+		http.Error(w, "Redis unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 func (a *analyzer) receiveMetric(w http.ResponseWriter, r *http.Request) {

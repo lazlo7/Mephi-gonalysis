@@ -1,0 +1,111 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gonalysis
+data:
+  REDIS_ADDR: redis-master:6379
+  CACHE_ENABLED: "true"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gonalysis
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gonalysis
+  template:
+    metadata:
+      labels:
+        app: gonalysis
+    spec:
+      containers:
+        - name: gonalysis
+          image: gonalysis:local
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: gonalysis
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis
+                  key: redis-password
+          resources:
+            requests:
+              cpu: 30m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gonalysis
+spec:
+  selector:
+    app: gonalysis
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gonalysis
+spec:
+  ingressClassName: nginx
+  rules:
+    - http:
+        paths:
+          - path: /metrics
+            pathType: Exact
+            backend:
+              service:
+                name: gonalysis
+                port:
+                  name: http
+          - path: /analyze
+            pathType: Exact
+            backend:
+              service:
+                name: gonalysis
+                port:
+                  name: http
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gonalysis
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gonalysis
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
