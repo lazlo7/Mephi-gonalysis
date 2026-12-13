@@ -1,0 +1,53 @@
+server:
+  global:
+    scrape_interval: 15s
+    evaluation_interval: 5s
+  retention: 2d
+  persistentVolume:
+    size: 2Gi
+
+scrapeConfigs:
+  gonalysis:
+    scrape_interval: 5s
+    scrape_timeout: 4s
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [gonalysis]
+    relabel_configs:
+      - action: keep
+        source_labels: [__meta_kubernetes_pod_label_app, __meta_kubernetes_pod_container_port_name, __meta_kubernetes_pod_phase]
+        regex: gonalysis;http;Running
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+
+serverFiles:
+  alerting_rules.yml:
+    groups:
+      - name: gonalysis
+        rules:
+          - alert: GonalysisHighAnomalyRate
+            expr: round(sum(increase(gonalysis_anomalies_total{job="gonalysis"}[1m]))) > 5
+            labels:
+              severity: warning
+            annotations:
+              summary: More than 5 anomalous samples in the last minute
+
+alertmanager:
+  enabled: true
+  persistence:
+    enabled: false
+  config:
+    route:
+      receiver: local
+    receivers:
+      - name: local
+
+kube-state-metrics:
+  enabled: true
+prometheus-node-exporter:
+  enabled: false
+prometheus-pushgateway:
+  enabled: false

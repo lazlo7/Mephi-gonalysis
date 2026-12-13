@@ -1,0 +1,162 @@
+{
+  "uid": "gonalysis-scaling",
+  "title": "Kubernetes autoscaling",
+  "tags": [
+    "gonalysis"
+  ],
+  "schemaVersion": 39,
+  "refresh": "5s",
+  "time": {
+    "from": "now-10m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Available replicas",
+      "gridPos": { "x": 0, "y": 0, "w": 8, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {"unit":"short","min":0,"decimals":0,"color":{"mode":"fixed","fixedColor":"green"}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kube_deployment_status_replicas_available{namespace=\"gonalysis\",deployment=\"gonalysis\"}",
+          "legendFormat": "Ready",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "options": {
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "value"
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Desired replicas",
+      "gridPos": { "x": 8, "y": 0, "w": 8, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {"unit":"short","min":0,"decimals":0,"color":{"mode":"fixed","fixedColor":"blue"}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kube_horizontalpodautoscaler_status_desired_replicas{namespace=\"gonalysis\",horizontalpodautoscaler=\"gonalysis\"}",
+          "legendFormat": "Desired",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "options": {
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "value"
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "CPU relative to request",
+      "gridPos": { "x": 16, "y": 0, "w": 8, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {"unit":"percent","min":0,"decimals":0,"color":{"mode":"thresholds"},"thresholds":{"mode":"absolute","steps":[{"color":"green","value":null},{"color":"red","value":70}]}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kube_horizontalpodautoscaler_status_target_metric{namespace=\"gonalysis\",horizontalpodautoscaler=\"gonalysis\",metric_name=\"cpu\",metric_target_type=\"utilization\"}",
+          "legendFormat": "CPU",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "options": {
+        "textMode": "value",
+        "graphMode": "none",
+        "colorMode": "value"
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Deployment and autoscaler",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 12 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {"unit":"short","min":0,"decimals":0,"max":5,"custom":{"lineWidth":2,"fillOpacity":10,"showPoints":"never"}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kube_deployment_status_replicas_available{namespace=\"gonalysis\",deployment=\"gonalysis\"}",
+          "legendFormat": "Available",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "kube_horizontalpodautoscaler_status_desired_replicas{namespace=\"gonalysis\",horizontalpodautoscaler=\"gonalysis\"}",
+          "legendFormat": "Desired",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi"
+        },
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Average CPU utilization",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 12 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {"unit":"percent","min":0,"custom":{"lineWidth":2,"fillOpacity":10,"showPoints":"never"}},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kube_horizontalpodautoscaler_status_target_metric{namespace=\"gonalysis\",horizontalpodautoscaler=\"gonalysis\",metric_name=\"cpu\",metric_target_type=\"utilization\"}",
+          "legendFormat": "CPU",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "kube_horizontalpodautoscaler_spec_target_metric{namespace=\"gonalysis\",horizontalpodautoscaler=\"gonalysis\",metric_name=\"cpu\",metric_target_type=\"utilization\"}",
+          "legendFormat": "HPA target",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "options": {
+        "tooltip": {
+          "mode": "multi"
+        },
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      }
+    }
+  ]
+}

@@ -99,6 +99,67 @@ After Go changes, repeat the Docker build and image load commands, then run
 Use `minikube stop -p gonalysis` to pause the cluster and
 `minikube start -p gonalysis` to resume it.
 
+## Monitoring in Minikube
+
+After deploying the application, install the monitoring stack in the same
+cluster. Prometheus discovers each running Go pod by label and scrapes its
+HTTP port every 5 seconds. It keeps two days of data on a 2 GiB volume.
+
+```sh
+helm upgrade --install prometheus prometheus \
+  --repo https://prometheus-community.github.io/helm-charts --version 31.3.1 \
+  --kube-context gonalysis -n monitoring --create-namespace \
+  -f monitoring/prometheus.yaml --wait
+kubectl --context gonalysis -n monitoring create configmap gonalysis-dashboards \
+  --from-file=monitoring/dashboards/ --dry-run=client -o yaml | \
+  kubectl --context gonalysis -n monitoring apply -f -
+helm upgrade --install grafana grafana \
+  --repo https://grafana-community.github.io/helm-charts --version 15.5.0 \
+  --kube-context gonalysis -n monitoring -f monitoring/grafana.yaml --wait
+kubectl --context gonalysis -n monitoring get pods
+```
+
+Open Grafana at [localhost:3000](http://localhost:3000) using the following
+port forward. Sign in as `admin` with the password printed by the first command.
+Keep this password out of screenshots and logs.
+
+```sh
+kubectl --context gonalysis -n monitoring get secret grafana \
+  -o jsonpath='{.data.admin-password}' | base64 --decode && echo
+kubectl --context gonalysis -n monitoring port-forward svc/grafana 3000:80
+```
+
+Under **Dashboards > Gonalysis**, the three dashboards refresh every 5 seconds.
+
+| Dashboard              | Measurements                                              |
+|------------------------|-----------------------------------------------------------|
+| Traffic and latency    | RPS by pod, successful requests, p50, p95 and p99 latency |
+| Anomalies and cache    | Anomaly count and percentage, cache hits and misses       |
+| Kubernetes autoscaling | Available and desired replicas, CPU and HPA target        |
+
+To inspect the Prometheus targets and Alertmanager alerts, run each port
+forward in a separate terminal.
+
+```sh
+kubectl --context gonalysis -n monitoring port-forward svc/prometheus-server 9090:80
+kubectl --context gonalysis -n monitoring port-forward svc/prometheus-alertmanager 9093:9093
+```
+
+At [Prometheus](http://localhost:9090/targets), check that the `gonalysis`
+job has one healthy target per replica. The `GonalysisHighAnomalyRate` rule
+fires when the estimated number of anomalous samples across all replicas
+exceeds 5 in the last minute. Alerts appear in the local
+[Alertmanager UI](http://localhost:9093) without sending external notifications.
+
+After setting up Locust as described below, run a short mix of spikes and
+analysis reads through Ingress. Watch Alertmanager during the run, then
+allow about a minute for the spikes to leave the alert window.
+
+```sh
+.venv/bin/locust -f loadtest/locustfile.py -H "http://$(minikube -p gonalysis ip)" \
+  --headless -u 15 -r 15 -t 35s --tags spikes analysis
+```
+
 ## Shared state and caching
 
 | Variable         | Default          | Purpose                                      |
