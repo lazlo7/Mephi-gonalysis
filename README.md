@@ -1,25 +1,51 @@
 # Gonalysis
 
 Gonalysis is a Go HTTP service for simulated CPU and request rate measurements.
-It forecasts the next sample and detects anomalies using the last 50 events.
+It forecasts the next sample with a rolling mean and flags anomalies using
+the previous 50 events. All replicas share one stream in Redis.
+
+Run commands from the repository root. Choose the setup that fits your goal.
+
+- [Docker Compose](#run-with-docker-compose) starts the API and Redis with a single command.
+- [Direct host setup](#run-directly-on-the-host) supports [cache comparisons](#cache-comparison) and [Go profiling](#cpu-and-allocation-profiles).
+- [Minikube](#deploy-to-minikube) adds NGINX Ingress, [monitoring](#monitoring-in-minikube) and [autoscaling under load](#ingress-and-autoscaling).
+
+## How it works
+
+1. A Go [HTTP handler](main.go) validates each `POST /metrics` sample.
+   A [Redis transaction](redis.go) appends it, trims the history, invalidates
+   the cache and returns a snapshot for that request.
+2. The handler sends the snapshot over a channel to an [analytics goroutine](analytics.go)
+   in the same process. It computes the CPU and RPS forecasts and checks
+   each value for an anomaly. The handler waits for the result before replying.
+3. `GET /analyze` reads the cached result or recomputes it from Redis.
+   [Prometheus metrics](metrics.go) count an anomalous submission once,
+   even when both values are flagged or clients read the result repeatedly.
+
+The Kubernetes setup scales the Go pods. Redis runs as a single instance.
+Its restart clears the window, and the data endpoints are unavailable while
+it is offline. This setup is intended for local experiments.
 
 ## Run with Docker Compose
 
-From the repository root, build the Go image and start the service with Redis.
-Keep port 8080 free on the host.
+Use Docker with the Compose plugin and keep host port 8080 free.
+The following commands were tested with Docker 29.9.1 and Compose 5.6.0.
 
 ```sh
 docker compose up --build -d --wait
 docker compose ps
 docker image ls gonalysis:local
+curl -i http://localhost:8080/ready
 ```
 
 The multi-stage build uses Go 1.26 and copies only the static binary into
-the runtime image. The service runs as UID 10001 and listens on host address
-`127.0.0.1:8080`. Redis is accessible inside the Compose network on
-`redis:6379`. Its port is not published to the host.
+the runtime image (22.68 MB in the tested build). The service runs as UID
+10001. Compose publishes the API on `127.0.0.1:8080` and keeps Redis
+at `redis:6379` inside the Compose network.
 
-After testing, stop the containers and remove their temporary data.
+Once `/ready` returns HTTP 200, [submit a sample](#try-the-service) or
+[check forecast accuracy](#check-forecast-accuracy). After testing, stop
+the containers and remove their temporary data.
 
 ```sh
 docker compose down --volumes
@@ -27,17 +53,18 @@ docker compose down --volumes
 
 ## Run directly on the host
 
-Use Go 1.22 or newer and Redis. Start a dedicated Redis instance from the
-repository root if you don't already have one for this project.
+Use Go 1.22 or newer and Redis (tested with Go 1.26.9 and Redis 8.10.2).
+Stop the Compose setup first to free port 8080. Start a dedicated Redis on
+port 6380 to keep test data separate from any server on the default port.
 
 ```sh
-redis-server redis.conf
+redis-server redis.conf --port 6380
 ```
 
 In a second terminal, start the Go service from the repository root.
 
 ```sh
-go run .
+REDIS_ADDR=127.0.0.1:6380 HTTP_ADDR=127.0.0.1:8080 go run .
 ```
 
 ## Try the service
@@ -52,11 +79,18 @@ curl -i http://localhost:8080/metrics \
 curl -i http://localhost:8080/analyze
 ```
 
+With an empty history, the first prediction matches the submitted values.
+See the [HTTP API](#http-api) for validation rules and the
+[analytics example](#analytics) for the full response.
+
 ## Deploy to Minikube
 
 The local Kubernetes setup uses Docker on Linux, Minikube 1.39.0,
 kubectl 1.37.0 and Helm 3.19.4. Run these commands from the repository root.
-The profile and namespace are both named `gonalysis`.
+The profile and application namespace are both named `gonalysis`. The host
+must have room for a cluster with 4 CPUs and 6144 MB of memory, and must
+be able to reach the Minikube IP directly.
+The first setup downloads the images and Helm charts. No registry push is needed.
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -85,10 +119,11 @@ other traffic because it replaces the samples in the rolling window.
 
 ```sh
 kubectl --context gonalysis -n gonalysis get pods,svc,ingress,hpa
+kubectl --context gonalysis -n gonalysis wait --for=condition=ScalingActive hpa/gonalysis --timeout=180s
 kubectl --context gonalysis -n gonalysis top pods
 address=$(minikube -p gonalysis ip)
 python3 scripts/check_analytics.py "$address:80"
-curl -s "http://$address/analyze"
+curl -fsS "http://$address/analyze"
 ```
 
 Ingress routes `/metrics` and `/analyze`. A scrape through Ingress returns
@@ -152,12 +187,16 @@ fires when the estimated number of anomalous samples across all replicas
 exceeds 5 in the last minute. Alerts appear in the local
 [Alertmanager UI](http://localhost:9093) without sending external notifications.
 
-After setting up Locust as described below, run a short mix of spikes and
-analysis reads through Ingress. Watch Alertmanager during the run, then
-allow about a minute for the spikes to leave the alert window.
+After [setting up Locust](#set-up-locust), submit a sample so the first
+analysis read has data. Run a short mix of spikes and analysis reads through
+Ingress. Watch Alertmanager during the run, then allow about a minute for
+the spikes to leave the alert window.
 
 ```sh
-.venv/bin/locust -f loadtest/locustfile.py -H "http://$(minikube -p gonalysis ip)" \
+host="http://$(minikube -p gonalysis ip)"
+curl -fsS "$host/metrics" -H 'Content-Type: application/json' \
+  -d '{"timestamp":1735689600,"cpu":45.7,"rps":850}'
+.venv/bin/locust -f loadtest/locustfile.py -H "$host" \
   --headless -u 15 -r 15 -t 35s --tags spikes analysis
 ```
 
@@ -171,11 +210,12 @@ allow about a minute for the spikes to leave the alert window.
 | `CACHE_ENABLED`  | `true`           | Set to `false` to bypass the analysis cache  |
 | `PPROF_ENABLED`  | `false`          | Set to `true` for local profiling            |
 
-All instances connected to the same Redis server share one stream. To compare
-the cached and uncached results, start another instance and read both endpoints.
+To compare cached and uncached results, keep the [direct host setup](#run-directly-on-the-host)
+running. Start a second instance in another terminal using the same Redis server.
+Read both endpoints from a separate shell.
 
 ```sh
-HTTP_ADDR=:8081 CACHE_ENABLED=false go run .
+REDIS_ADDR=127.0.0.1:6380 HTTP_ADDR=127.0.0.1:8081 CACHE_ENABLED=false go run .
 ```
 
 ```sh
@@ -189,7 +229,7 @@ result and increments `gonalysis:version`. Go caches the new analysis for
 60 seconds only if that version is still current. A cache miss triggers
 recalculation from the shared history. Disabling the cache keeps this history.
 
-The local Redis configuration sets a 64 MB memory limit and uses
+The local Redis configuration sets a 64 MiB memory limit and uses
 `volatile-lru` to evict expiring results while retaining the sample window.
 Restarting Go preserves the window. Restarting this nonpersistent Redis
 instance clears it.
@@ -250,6 +290,18 @@ The script fills the window with 50 samples and evaluates 1000 more, including
 Accuracy is `100 * (1 - sum(abs(prediction - actual)) / sum(actual))` for each
 metric. A normal event counts as a false positive if either metric is flagged.
 
+With seed 42, the host, Compose and Minikube runs produced the same results.
+
+```text
+CPU forecast accuracy: 93.91%
+RPS forecast accuracy: 94.58%
+Detected spikes: 10/10
+False positives: 93/990 (9.39%)
+```
+
+These figures describe the generated stream. Accuracy and false positives
+depend on the distribution of the input data.
+
 ## Prometheus metrics
 
 Run `curl -s http://localhost:8080/metrics | grep '^gonalysis_'` to inspect
@@ -267,9 +319,10 @@ Use `sum(rate(gonalysis_http_requests_total[1m]))` for service RPS and
 `sum(increase(gonalysis_anomalies_total[1m]))` for anomalies per minute.
 The RPS value inside a submitted sample is simulated device data.
 
-## Local load tests
+## Set up Locust
 
-Start Redis and the service, then install Locust in a virtual environment.
+For both local and Minikube load tests, install Locust in a virtual
+environment. Use Python 3.11 or newer with `venv` and pip (tested on 3.12.3).
 
 ```sh
 python3 -m venv .venv
@@ -277,6 +330,9 @@ python3 -m venv .venv
 mkdir -p loadtest/results
 ```
 
+## Local load tests
+
+Start the service on port 8080 via Compose or directly on the host.
 Each user targets 10 requests per second. These short ingestion runs target
 500 and 1000 RPS. Locust resets statistics once all users have started.
 
@@ -311,9 +367,16 @@ analysis reads all hit the cache and left the anomaly counter unchanged.
 
 ### Ingress and autoscaling
 
-Start with two ready replicas and no other application traffic. From the
-repository root, run `bash loadtest/run.sh` with Minikube, kubectl and the
-Locust environment available. It runs two ingestion stages through NGINX
+Start with two ready replicas and no other application traffic. After
+[installing Locust](#set-up-locust), open the Grafana dashboards and run
+the following commands with Minikube and kubectl on your PATH.
+
+```sh
+kubectl --context gonalysis -n gonalysis get deployment,hpa
+bash loadtest/run.sh
+```
+
+The [script](loadtest/run.sh) runs two ingestion stages through NGINX
 Ingress. The first targets 500 RPS for 5 minutes. The second uses 105 users
 at 10 requests per second for 1 minute to offer 5% headroom above 1000 RPS.
 Locust reports achieved throughput after ramp-up.
@@ -373,10 +436,16 @@ the cached result.
 
 ### CPU and allocation profiles
 
-Start a single local instance with `PPROF_ENABLED=true go run .` and Redis
-running. Profiling is off by default and binds only to `127.0.0.1:6060`.
-Start the 1000 RPS ingestion test in another terminal. While it runs, capture
-the profiles and inspect cumulative costs.
+Keep the [host Redis instance](#run-directly-on-the-host) running and stop
+the local Gonalysis instances. Profiling is off by default and binds only to
+`127.0.0.1:6060` when enabled.
+
+```sh
+REDIS_ADDR=127.0.0.1:6380 HTTP_ADDR=127.0.0.1:8080 PPROF_ENABLED=true go run .
+```
+
+Start the [1000 RPS ingestion test](#local-load-tests) in another terminal.
+While it runs, capture the profiles and inspect cumulative costs.
 
 ```sh
 mkdir -p loadtest/results
