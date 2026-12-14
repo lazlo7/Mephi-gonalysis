@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"strings"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -88,10 +89,14 @@ func (a *analyzer) snapshot(ctx context.Context, sample *metricRequest) ([]metri
 		return nil, "", err
 	}
 
-	samples := make([]metricRequest, len(rows.Val()))
-	for i, row := range rows.Val() {
-		m := &samples[i]
-		if err := json.Unmarshal([]byte(row), m); err != nil || m.CPU == nil || m.RPS == nil {
+	// Decode the whole window once, keeping the existing Redis row format.
+	data := "[" + strings.Join(rows.Val(), ",") + "]"
+	samples := make([]metricRequest, 0, len(rows.Val()))
+	if err := json.Unmarshal([]byte(data), &samples); err != nil || len(samples) != len(rows.Val()) {
+		return nil, "", errors.New("invalid window in Redis")
+	}
+	for _, m := range samples {
+		if m.CPU == nil || m.RPS == nil {
 			return nil, "", errors.New("invalid sample in Redis")
 		}
 	}

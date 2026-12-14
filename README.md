@@ -75,8 +75,9 @@ kubectl --context gonalysis -n gonalysis rollout status deployment/gonalysis
 The Bitnami chart runs a single Redis Deployment with ephemeral storage.
 The application reads its Redis password from the Helm-generated Secret and
 its connection address and cache setting from a ConfigMap. Each Go pod requests
-30 millicores of CPU. The HPA targets 70% of that request on average and
-keeps 2 to 5 replicas.
+85 millicores of CPU. The HPA targets 70% of that request on average and
+keeps 2 to 5 replicas. Its scale-down stabilization window is 60 seconds.
+During shutdown each pod waits 5 seconds for Ingress to update its endpoints.
 
 Check the deployment and send samples through NGINX Ingress. CPU readings
 can take a minute to appear after startup. Run the synthetic check without
@@ -168,6 +169,7 @@ allow about a minute for the spikes to leave the alert window.
 | `REDIS_ADDR`     | `localhost:6379` | Redis host and port                          |
 | `REDIS_PASSWORD` | Empty            | Password for the default Redis user          |
 | `CACHE_ENABLED`  | `true`           | Set to `false` to bypass the analysis cache  |
+| `PPROF_ENABLED`  | `false`          | Set to `true` for local profiling            |
 
 All instances connected to the same Redis server share one stream. To compare
 the cached and uncached results, start another instance and read both endpoints.
@@ -287,9 +289,9 @@ Each user targets 10 requests per second. These short ingestion runs target
 
 Use `--tags spikes` to inject a CPU and RPS spike every 100th submission.
 Use `--tags analysis` to benchmark reads after submitting at least one sample.
-Select one tag per run. Check the measured request rate, failure count and
-95th percentile latency in milliseconds in the Locust summary. CSV output
-under `loadtest/results/` is ignored by Git.
+Select one tag per run for isolated measurements. Check the request rate,
+failure count and 95th percentile latency in milliseconds in the Locust
+summary. CSV output under `loadtest/results/` is ignored by Git.
 
 ### Preliminary local baseline
 
@@ -304,3 +306,90 @@ caching enabled. Each run measured about 31 seconds after ramp-up.
 Neither ingestion run raised an anomaly. In a separate run with 990 samples
 and 9 injected spikes, the anomaly counter increased by 9. The next 490
 analysis reads all hit the cache and left the anomaly counter unchanged.
+
+## Performance checks
+
+### Ingress and autoscaling
+
+Start with two ready replicas and no other application traffic. From the
+repository root, run `bash loadtest/run.sh` with Minikube, kubectl and the
+Locust environment available. It runs two ingestion stages through NGINX
+Ingress. The first targets 500 RPS for 5 minutes. The second uses 105 users
+at 10 requests per second for 1 minute to offer 5% headroom above 1000 RPS.
+Locust reports achieved throughput after ramp-up.
+
+Each run creates a timestamped directory under `loadtest/results/`. It contains
+Locust logs and CSVs, HPA and pod resource readings, and status codes from a
+separate `GET /analyze` probe approximately once per second. Locust latency
+includes the network and Ingress. Grafana's latency panels measure time
+inside the Go handlers. If Locust reports failed requests, the script finishes
+both stages, saves the results and exits with a nonzero status.
+
+The final Minikube run used 4 CPUs, 6144 MB of memory and the 85m CPU
+request per replica. Locust measured the following results through Ingress.
+
+| Stage     | Users | Measured RPS | Requests | Failures | p95 latency |
+|-----------|------:|-------------:|---------:|---------:|------------:|
+| Sustained |    50 |       494.18 |   149153 |        3 |        8 ms |
+| Peak      |   105 |      1051.17 |    64971 |        0 |       15 ms |
+
+The HPA scaled from 2 to 4 ready replicas during the sustained stage.
+Three submissions timed out after 60 seconds around scale-up. Their cause
+was not established. The client averaged slightly below 500 RPS over the
+full stage. All 345 independent read probes returned HTTP 200 across the
+two stages. The peak stage started separately after the timeouts stopped
+the initial script. The script now retains failures and continues.
+
+At 45m per pod the first five-minute trial reached 500.15 RPS but used
+all 5 replicas. At 95m the service settled at 3 replicas. The final 85m
+setting leaves room for one more replica at the sustained load.
+
+After the load stopped, the deployment returned to 2 ready replicas.
+Redis used 1.31 MiB of its 64 MiB limit, with no evictions or rejected
+connections. During a separate rolling restart with the 5-second preStop
+delay, all 120 read probes returned HTTP 200. The slowest took 32.52 ms.
+
+### Cache comparison
+
+Start the two local Go instances described under **Shared state and caching**
+on ports 8080 (cache enabled) and 8081 (cache disabled) with the same Redis.
+Fill the window, then keep it unchanged during the comparison.
+
+```sh
+python3 scripts/check_analytics.py
+python3 scripts/compare_cache.py
+```
+
+The script alternates the order of the two requests on persistent connections.
+It discards 100 warm-up pairs, times 5000 reads per instance and checks that
+the responses match. The reported improvement is the reduction in mean
+end-to-end latency for repeated reads of a full window.
+
+Across three local trials with 15000 timed reads per configuration, mean
+latency fell from 257.72 to 179.60 microseconds with caching enabled (30.31%).
+Each trial returned identical analytics from both instances. These numbers
+apply to repeated reads without concurrent writes. New samples invalidate
+the cached result.
+
+### CPU and allocation profiles
+
+Start a single local instance with `PPROF_ENABLED=true go run .` and Redis
+running. Profiling is off by default and binds only to `127.0.0.1:6060`.
+Start the 1000 RPS ingestion test in another terminal. While it runs, capture
+the profiles and inspect cumulative costs.
+
+```sh
+mkdir -p loadtest/results
+curl -fsS 'http://127.0.0.1:6060/debug/pprof/profile?seconds=20' -o loadtest/results/cpu.pprof
+curl -fsS http://127.0.0.1:6060/debug/pprof/allocs -o loadtest/results/allocs.pprof
+go tool pprof -top -cum loadtest/results/cpu.pprof
+go tool pprof -top -cum loadtest/results/allocs.pprof
+```
+
+In the initial profile, JSON decoding accounted for 33.82% of CPU samples.
+The service now decodes each window of up to 51 Redis entries in one batch
+using the existing storage format. Two local runs at about 1000 RPS each completed
+23900 measured submissions without failures. Sampled CPU time in the
+20-second profiles fell from 5.44 to 4.92 seconds. The allocation profiles
+estimated 578.65 MB before and 435.75 MB after the change. These figures
+measure cumulative allocations, separate from the live memory footprint.

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"time"
 
@@ -38,6 +39,13 @@ func main() {
 		jobs:  make(chan job),
 	}
 	go a.run()
+
+	// Profiling is opt-in and only available on a separate loopback listener.
+	if os.Getenv("PPROF_ENABLED") == "true" {
+		go func() {
+			log.Printf("pprof: %v", http.ListenAndServe("127.0.0.1:6060", nil))
+		}()
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", health)
