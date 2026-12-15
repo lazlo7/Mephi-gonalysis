@@ -1,13 +1,14 @@
 # Gonalysis
 
-A Go HTTP service that forecasts CPU usage and request rate using a 50-sample
-rolling mean. Starting with sample 51, it flags values more than two standard
-deviations from the previous 50. Replicas share one stream and a 60-second
-analysis cache in Redis. New writes invalidate the cache.
+Gonalysis - небольшой сервис на Go. Для прогноза загрузки CPU и числа запросов
+в секунду (RPS) он берет среднее за последние 50 измерений. Начиная с 51-го
+измерения сервис отмечает аномалии, если значение отличается от среднего за
+предыдущие 50 измерений больше чем на два стандартных отклонения.
+У всех реплик общая история в Redis. Кэш действует 60 секунд или до новой записи.
 
-## Quick start
+## Быстрый запуск
 
-Run from the repository root with Docker Compose and port 8080 free.
+Нужны Docker Compose и свободный порт 8080. Команды запускаем из корня проекта.
 
 ```sh
 docker compose up --build -d --wait
@@ -18,21 +19,23 @@ curl -i http://localhost:8080/metrics \
 curl -i http://localhost:8080/analyze
 ```
 
-| Endpoint        | Purpose                                                      |
-|-----------------|--------------------------------------------------------------|
-| `POST /metrics` | Submit Unix time in seconds, CPU (0-100%) and RPS (>= 0).    |
-| `GET /analyze`  | Get forecasts and anomaly flags. Returns 204 before a write. |
-| `GET /metrics`  | Scrape Prometheus metrics for one replica.                   |
-| `GET /health`   | Check the Go process.                                        |
-| `GET /ready`    | Check Redis connectivity.                                    |
+Остановка - `docker compose down --volumes`. При перезапуске Redis история пропадает.
 
-Stop with `docker compose down --volumes`. Restarting Redis clears the history.
+## API
 
-## Minikube
+| Запрос          | Что делает                                                           |
+|-----------------|----------------------------------------------------------------------|
+| `POST /metrics` | Принимает время Unix в секундах, CPU (0-100%) и RPS (от 0).          |
+| `GET /analyze`  | Отдает прогноз и признаки аномалий. До первой записи возвращает 204. |
+| `GET /metrics`  | Отдает метрики одной реплики для Prometheus.                         |
+| `GET /health`   | Проверяет, работает ли сам сервис.                                   |
+| `GET /ready`    | Проверяет связь с Redis.                                             |
 
-Use Docker on Linux, Minikube, kubectl and Helm. The cluster needs 4 CPUs
-and 6144 MB of memory. NGINX exposes `/metrics` and `/analyze`. The HPA
-scales from 2 to 5 replicas at a target of 70% CPU utilization.
+## Запуск в Minikube
+
+На Linux нужны Docker, Minikube, kubectl и Helm. Кластеру выделяем 4 CPU и 6144 МБ.
+NGINX принимает запросы на `/metrics` и `/analyze`. HPA поддерживает от 2 до 5
+реплик при целевой загрузке CPU 70%.
 
 ```sh
 minikube start -p gonalysis --driver=docker --cpus=4 --memory=6144 \
@@ -49,11 +52,11 @@ kubectl --context gonalysis -n gonalysis get pods,ingress,hpa
 curl -i "http://$(minikube -p gonalysis ip)/analyze"
 ```
 
-After Go changes, rebuild and reload the image, then run
+После правок в Go заново собираем и загружаем образ, затем выполняем
 `kubectl --context gonalysis -n gonalysis rollout restart deployment/gonalysis`.
-Pause the cluster with `minikube stop -p gonalysis`.
+Остановка кластера - `minikube stop -p gonalysis`.
 
-### Monitoring
+## Мониторинг
 
 ```sh
 helm upgrade --install prometheus prometheus \
@@ -68,9 +71,8 @@ helm upgrade --install grafana grafana \
   --kube-context gonalysis -n monitoring -f monitoring/grafana.yaml --wait
 ```
 
-Sign in to [Grafana](http://localhost:3000) as `admin` with the password
-printed below. Open **Dashboards > Gonalysis** for traffic, latency,
-anomalies, cache activity and autoscaling.
+Первая команда покажет пароль для `admin`, вторая откроет [Grafana](http://localhost:3000).
+В **Dashboards > Gonalysis** видны нагрузка, задержки, аномалии, кэш и число реплик.
 
 ```sh
 kubectl --context gonalysis -n monitoring get secret grafana \
@@ -78,46 +80,48 @@ kubectl --context gonalysis -n monitoring get secret grafana \
 kubectl --context gonalysis -n monitoring port-forward svc/grafana 3000:80
 ```
 
-Prometheus scrapes each pod every 5 seconds. More than 5 anomalous samples
-in a minute trigger a local Alertmanager alert. Run each forward separately.
+Prometheus опрашивает поды каждые 5 секунд. Если за минуту набралось больше 5
+аномалий, в Alertmanager появится предупреждение. Команды запускаем в разных терминалах.
 
 ```sh
 kubectl --context gonalysis -n monitoring port-forward svc/prometheus-server 9090:80
 kubectl --context gonalysis -n monitoring port-forward svc/prometheus-alertmanager 9093:9093
 ```
 
-## Verification
+## Тестирование
 
-Choose one accuracy check and stop other traffic. It replaces the sample window.
+Для проверки точности останавливаем остальной трафик и выбираем одну команду.
+Скрипт заменит историю измерений тестовыми данными.
 
 ```sh
-python3 scripts/check_analytics.py                                  # Local
+python3 scripts/check_analytics.py                                  # Локально
 python3 scripts/check_analytics.py "$(minikube -p gonalysis ip):80"  # Minikube
 ```
 
-For load tests, install Locust with Python 3.11+ and choose a target.
+Для нагрузочных тестов ставим Locust (Python 3.11+) и выбираем один сценарий.
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r loadtest/requirements.txt
 
-# Local service, 1000 RPS target
+# Локально, цель 1000 RPS
 .venv/bin/locust -f loadtest/locustfile.py -H http://localhost:8080 \
   --headless --reset-stats -u 100 -r 25 -t 34s --tags ingest
 
-# Minikube, 500 RPS for 5 minutes followed by 1050 RPS for 1 minute
+# Minikube, 5 минут на 500 RPS и еще минута на 1050 RPS
 bash loadtest/run.sh
 ```
 
-The [Minikube script](loadtest/run.sh) saves Locust results, scaling logs
-and read probes under `loadtest/results/`. The sustained run reached
-494.18 RPS (8 ms p95, 3 timeouts) and scaled from 2 to 4 replicas.
-The separate peak run reached 1051.17 RPS (15 ms p95, no failures).
+[Скрипт для Minikube](loadtest/run.sh) сохраняет результаты Locust, логи
+масштабирования и проверки доступности в `loadtest/results/`.
 
-### Local cache comparison
+- За 5 минут - 494.18 RPS, p95 8 мс, 3 тайм-аута. Число реплик выросло с 2 до 4.
+- В отдельном тесте на пике - 1051.17 RPS, p95 15 мс, без ошибок.
 
-Stop Compose first. With Go 1.22+ and Redis, run each server in a separate
-terminal, then run the checks with no other traffic.
+## Сравнение работы с кэшем и без него
+
+Останавливаем Compose. Запускаем Redis и две копии сервиса (Go 1.22+).
+Для каждой команды нужен отдельный терминал.
 
 ```sh
 redis-server redis.conf --port 6380
@@ -125,10 +129,12 @@ REDIS_ADDR=127.0.0.1:6380 HTTP_ADDR=127.0.0.1:8080 go run .
 REDIS_ADDR=127.0.0.1:6380 HTTP_ADDR=127.0.0.1:8081 CACHE_ENABLED=false go run .
 ```
 
+В четвертом терминале сравниваем время чтения. Во время замера ничего не записываем.
+
 ```sh
 python3 scripts/check_analytics.py
 python3 scripts/compare_cache.py
 ```
 
-For CPU and memory profiling, start one Go process with `PPROF_ENABLED=true`
-and open [pprof](http://127.0.0.1:6060/debug/pprof/).
+Для профилирования CPU и памяти запускаем одну копию сервиса с `PPROF_ENABLED=true`
+и открываем [pprof](http://127.0.0.1:6060/debug/pprof/).
